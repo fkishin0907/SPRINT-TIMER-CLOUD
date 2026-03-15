@@ -1,0 +1,1113 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { Camera, Settings, RotateCcw, Play, Check, Crosshair, ChevronLeft, ChevronRight, Smartphone, Link as LinkIcon, AlertCircle, ArrowLeft, Timer, MapPin, X, Zap, Volume2, Download, Upload } from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
+import { getFirestore, doc, onSnapshot, setDoc, getDoc, updateDoc } from 'firebase/firestore';
+
+// --- Firebase Initialization ---
+let firebaseConfig = { apiKey: "dummy", projectId: "dummy", appId: "dummy" };
+try {
+  if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+    const parsed = typeof __firebase_config === 'string' ? JSON.parse(__firebase_config) : __firebase_config;
+    if (parsed && Object.keys(parsed).length > 0) firebaseConfig = parsed;
+  }
+} catch (e) {
+  console.warn("Firebase config fallback");
+}
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// --- Constants ---
+const INTERNAL_W = 540; 
+const INTERNAL_H = 960; 
+const MAX_FRAMES = 150; 
+
+const DRIVE_AUDIO_URL = "https://corsproxy.io/?https://drive.google.com/uc?export=download&id=1qsdazwaojHPYz2nyIkw3ITf4kCzVEYp4";
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [role, setRole] = useState(null); 
+  const [roomId, setRoomId] = useState('');
+  const [isConnected, setIsConnected] = useState(false);
+  const [authError, setAuthError] = useState(false);
+  
+  const [appState, setAppState] = useState('INIT');
+  const [errorMessage, setErrorMessage] = useState('');
+  const [toastMessage, setToastMessage] = useState('');
+
+  const [reviewIndex, setReviewIndex] = useState(0);
+  const [recordedTimes, setRecordedTimes] = useState([]); 
+  
+  const [starterMode, setStarterMode] = useState('VOICE'); 
+  const [voiceSetDelay, setVoiceSetDelay] = useState(10); 
+  const [voiceGunDelay, setVoiceGunDelay] = useState(2.0); 
+  const [voiceRandomness, setVoiceRandomness] = useState(0.3); 
+  const [showStarterSettings, setShowStarterSettings] = useState(false);
+  const [showGlobalStarterSettings, setShowGlobalStarterSettings] = useState(false);
+  const [starterPhase, setStarterPhase] = useState('IDLE');
+  const [isTesting, setIsTesting] = useState(false);
+  const [customAudioLoaded, setCustomAudioLoaded] = useState(false); 
+  
+  const [goalMode, setGoalMode] = useState('AUTO'); 
+  const [highFpsMode, setHighFpsMode] = useState(false); 
+  const [expectedMin, setExpectedMin] = useState(15); 
+  const [expectedSec, setExpectedSec] = useState(0);  
+  const [recordBefore, setRecordBefore] = useState(30); 
+  const [recordDuration, setRecordDuration] = useState(10); 
+  const [sensitivity, setSensitivity] = useState(25); 
+  const [timeOffset, setTimeOffset] = useState(0); 
+  const [showSettings, setShowSettings] = useState(false); 
+  
+  // ★ 新規追加: カメラレンズとズーム機能のState
+  const [videoDevices, setVideoDevices] = useState([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState('');
+  const [zoomCapabilities, setZoomCapabilities] = useState(null);
+  const [zoomValue, setZoomValue] = useState(1);
+  const videoTrackRef = useRef(null);
+
+  const audioCtxRef = useRef(null); 
+  const gunAudioRef = useRef(null); 
+  const customGunBufferRef = useRef(null); 
+  const audioUnlockedRef = useRef(false);
+  
+  const starterTimeoutRefs = useRef([]);
+  const stateRef = useRef('INIT');
+  const startTimeRef = useRef(0);
+  const previousLineDataRef = useRef(null);
+  
+  const framesBufferRef = useRef([]); 
+  const postTriggerCounterRef = useRef(0);
+  const touchStartX = useRef(null); 
+  
+  const videoRef = useRef(null);
+  const displayCanvasRef = useRef(null); 
+  const reviewCanvasRef = useRef(null); 
+  const offscreenCanvasRef = useRef(null);
+  const timeDisplayRef = useRef(null);
+  const longDistStatusRef = useRef(null); 
+  const requestRef = useRef(null);
+
+  const resultLabel = role === 'GOAL' ? 'OFFICIAL RESULTS' : 'SPLIT TIMES';
+  const themeColor = role === 'GOAL' ? 'text-blue-400' : 'text-yellow-400';
+  const isCameraRole = role === 'GOAL' || role === 'CHECKPOINT';
+
+  useEffect(() => { stateRef.current = appState; }, [appState]);
+
+  const showToast = useCallback((msg) => {
+    setToastMessage(msg);
+    setTimeout(() => setToastMessage(''), 4000);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const audio = new Audio();
+      audio.crossOrigin = "anonymous";
+      audio.src = DRIVE_AUDIO_URL;
+      audio.preload = "auto";
+      gunAudioRef.current = audio;
+    }
+  }, []);
+
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) { setAuthError(true); }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  // --- ★ カメラの初期化（レンズ選択とズーム対応版） ---
+  const initCamera = useCallback(async (useHighFps, targetDeviceId = null) => {
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error("カメラ非対応");
+      
+      // 既存のカメラトラックを停止
+      if (videoRef.current && videoRef.current.srcObject) {
+        videoRef.current.srcObject.getTracks().forEach(t => t.stop());
+      }
+
+      const constraints = { 
+        video: { width: { ideal: INTERNAL_W }, height: { ideal: INTERNAL_H } },
+        audio: false 
+      };
+
+      // デバイスIDが指定されている場合はそのレンズを、なければ背面の標準カメラを優先
+      if (targetDeviceId) {
+        constraints.video.deviceId = { exact: targetDeviceId };
+      } else {
+        constraints.video.facingMode = 'environment';
+      }
+
+      if (useHighFps) constraints.video.frameRate = { ideal: 120, min: 60 };
+      
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      if (videoRef.current) { 
+        videoRef.current.srcObject = stream; 
+        videoRef.current.play(); 
+      }
+      
+      const track = stream.getVideoTracks()[0];
+      videoTrackRef.current = track;
+
+      // ★ ズーム機能のサポートをチェック
+      if (track.getCapabilities) {
+        const caps = track.getCapabilities();
+        if (caps.zoom) {
+          setZoomCapabilities({ min: caps.zoom.min, max: caps.zoom.max, step: caps.zoom.step || 0.1 });
+          setZoomValue(track.getSettings().zoom || caps.zoom.min);
+        } else {
+          setZoomCapabilities(null);
+        }
+      }
+
+      // ★ スマホに搭載されている全レンズ（デバイス）のリストを取得
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const vDevices = devices.filter(d => d.kind === 'videoinput');
+      setVideoDevices(vDevices);
+
+      if (!targetDeviceId && track.getSettings().deviceId) {
+        setSelectedDeviceId(track.getSettings().deviceId);
+      } else if (targetDeviceId) {
+        setSelectedDeviceId(targetDeviceId);
+      }
+
+      setAppState('IDLE');
+    } catch (err) { 
+      setErrorMessage("カメラの起動に失敗しました"); setRole(null); 
+    }
+  }, []);
+
+  // レンズ変更のハンドラ
+  const handleDeviceChange = (e) => {
+    const newDeviceId = e.target.value;
+    setSelectedDeviceId(newDeviceId);
+    initCamera(highFpsMode, newDeviceId);
+  };
+
+  // ズーム変更のハンドラ
+  const handleZoomChange = async (e) => {
+    const val = Number(e.target.value);
+    setZoomValue(val);
+    if (videoTrackRef.current) {
+      try {
+        await videoTrackRef.current.applyConstraints({ advanced: [{ zoom: val }] });
+      } catch (err) {
+        console.error("ズームの適用に失敗しました", err);
+      }
+    }
+  };
+
+  const handleFpsToggle = (val) => { 
+    setHighFpsMode(val); 
+    if (isCameraRole) initCamera(val, selectedDeviceId);  // 選択中のレンズを維持
+  };
+
+  const initGoalRole = async () => {
+    setRole('GOAL'); setAppState('INIT'); initCamera(highFpsMode);
+    try {
+      const newRoomId = Math.floor(1000 + Math.random() * 9000).toString();
+      setRoomId(newRoomId);
+      await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'races', newRoomId), { status: 'IDLE', startTime: 0, starterJoined: false });
+    } catch (err) { setErrorMessage("部屋作成エラー"); setRole(null); }
+  };
+
+  const [joinPin, setJoinPin] = useState('');
+  const joinRoom = async (selectedRole) => {
+    if (joinPin.length !== 4) { setErrorMessage("4桁の番号を入力"); setTimeout(() => setErrorMessage(''), 3000); return; }
+    if (selectedRole === 'CHECKPOINT') { setRole('CHECKPOINT'); setAppState('INIT'); initCamera(highFpsMode); } 
+    else { setAppState('INIT'); }
+
+    try {
+      const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'races', joinPin);
+      const docSnap = await getDoc(docRef);
+      if (docSnap.exists()) {
+        if (selectedRole === 'STARTER') {
+          await updateDoc(docRef, { starterJoined: true }); setIsConnected(true); setRoomId(joinPin); setRole(selectedRole); setAppState('IDLE');
+        } else { setRoomId(joinPin); }
+      } else { setErrorMessage("部屋が見つかりません"); setRole(null); setTimeout(() => setErrorMessage(''), 3000); }
+    } catch (error) { setErrorMessage("接続エラー"); setRole(null); setTimeout(() => setErrorMessage(''), 3000); }
+  };
+
+  useEffect(() => {
+    if (!user || !roomId) return;
+    const unsubscribe = onSnapshot(doc(db, 'artifacts', appId, 'public', 'data', 'races', roomId), (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        setIsConnected(data.starterJoined === true);
+
+        if (isCameraRole && stateRef.current === 'IDLE' && data.status === 'RUNNING') {
+          framesBufferRef.current = []; previousLineDataRef.current = null; startTimeRef.current = data.startTime; 
+          setShowSettings(false); setAppState('RUNNING');
+        }
+        if (isCameraRole && data.status === 'IDLE' && (stateRef.current === 'RESULT' || stateRef.current === 'REVIEW' || stateRef.current === 'RUNNING')) {
+          framesBufferRef.current = []; setRecordedTimes([]); setAppState('IDLE');
+        }
+        if (role === 'STARTER') {
+           if (data.status === 'IDLE') setAppState('IDLE');
+           if (data.status === 'RUNNING') setAppState('RUNNING');
+        }
+      }
+    });
+    return () => unsubscribe();
+  }, [user, roomId, role, isCameraRole]);
+
+  const resetRaceCloud = async () => {
+    if (!roomId) return;
+    try { await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'races', roomId), { status: 'IDLE', startTime: 0 }); } catch (e) { setErrorMessage("リセットに失敗"); }
+  };
+
+  useEffect(() => {
+    if (!isCameraRole) return;
+    const handleResize = () => { 
+      if (displayCanvasRef.current) { displayCanvasRef.current.width = window.innerWidth; displayCanvasRef.current.height = window.innerHeight; }
+      if (reviewCanvasRef.current) { reviewCanvasRef.current.width = window.innerWidth; reviewCanvasRef.current.height = window.innerHeight; }
+    };
+    window.addEventListener('resize', handleResize); handleResize(); return () => window.removeEventListener('resize', handleResize);
+  }, [isCameraRole]);
+
+  const formatTime = (ms) => {
+    const adjustedMs = Math.max(0, ms + timeOffset); 
+    const totalSec = Math.floor(adjustedMs / 1000);
+    const minutes = Math.floor(totalSec / 60); const seconds = totalSec % 60; const milliseconds = Math.floor(adjustedMs % 1000);
+    return `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}.${milliseconds.toString().padStart(3, '0')}`;
+  };
+
+  const tick = useCallback(() => {
+    if (!isCameraRole || !videoRef.current || videoRef.current.readyState < 2 || !displayCanvasRef.current) {
+      if (isCameraRole) requestRef.current = requestAnimationFrame(tick);
+      return;
+    }
+    
+    if (!offscreenCanvasRef.current) {
+      const c = document.createElement('canvas'); c.width = INTERNAL_W; c.height = INTERNAL_H; offscreenCanvasRef.current = c;
+    }
+
+    const currentState = stateRef.current;
+    const now = Date.now(); 
+    const v = videoRef.current; const c = displayCanvasRef.current; const ctx = c.getContext('2d', { alpha: false });
+    
+    const ratio = Math.max(c.width / v.videoWidth, c.height / v.videoHeight);
+    const dw = v.videoWidth * ratio; const dh = v.videoHeight * ratio;
+    const dx = (c.width - dw) / 2; const dy = (c.height - dh) / 2;
+
+    if (currentState === 'IDLE') {
+      ctx.drawImage(v, dx, dy, dw, dh);
+      if (timeDisplayRef.current) timeDisplayRef.current.innerText = "00:00.000";
+    } 
+    else if (currentState === 'RUNNING' || currentState === 'TRIGGERED') {
+      ctx.drawImage(v, dx, dy, dw, dh);
+      const elapsed = now - startTimeRef.current; 
+      if (timeDisplayRef.current) timeDisplayRef.current.innerText = formatTime(elapsed);
+
+      let shouldProcessFrames = true;
+      let isLongDistMonitoring = false;
+
+      if (currentState === 'RUNNING' && goalMode === 'LONG_DIST') {
+        const monitorStartMs = ((expectedMin * 60 + expectedSec) - recordBefore) * 1000;
+        if (elapsed < monitorStartMs) {
+          shouldProcessFrames = false; 
+          if (longDistStatusRef.current) {
+            const remainSec = Math.ceil((monitorStartMs - elapsed) / 1000);
+            longDistStatusRef.current.innerText = `待機中... 監視開始まであと ${remainSec} 秒`;
+            longDistStatusRef.current.className = "text-blue-400 font-bold text-lg flex items-center gap-2 bg-black/70 py-2 px-6 rounded-full backdrop-blur-md border border-blue-500/30 shadow-lg";
+          }
+        } else {
+          isLongDistMonitoring = true; 
+          if (longDistStatusRef.current) {
+            longDistStatusRef.current.innerHTML = `<div class="w-3 h-3 bg-red-500 rounded-full animate-ping"></div>通過判定を監視中...`;
+            longDistStatusRef.current.className = "animate-pulse text-red-500 font-bold text-lg flex items-center gap-2 bg-black/70 py-2 px-6 rounded-full backdrop-blur-md border border-red-500/30 shadow-lg";
+          }
+        }
+      }
+
+      if (shouldProcessFrames) {
+        const offCtx = offscreenCanvasRef.current.getContext('2d', { willReadFrequently: true, alpha: false });
+        
+        const vRatio = v.videoWidth / v.videoHeight;
+        const cRatio = INTERNAL_W / INTERNAL_H;
+        let sx = 0, sy = 0, sw = v.videoWidth, sh = v.videoHeight;
+        if (vRatio > cRatio) {
+          sw = v.videoHeight * cRatio; sx = (v.videoWidth - sw) / 2;
+        } else {
+          sh = v.videoWidth / cRatio; sy = (v.videoHeight - sh) / 2;
+        }
+        offCtx.drawImage(v, sx, sy, sw, sh, 0, 0, INTERNAL_W, INTERNAL_H);
+        
+        const frameData = offCtx.getImageData(0, 0, INTERNAL_W, INTERNAL_H);
+        framesBufferRef.current.push({ imageData: frameData, time: elapsed });
+        
+        if (framesBufferRef.current.length > MAX_FRAMES) {
+          framesBufferRef.current.shift();
+        }
+
+        const postTriggerFramesCount = highFpsMode ? 80 : 40; 
+        const slitXCenter = Math.floor(INTERNAL_W / 2);
+
+        if (currentState === 'RUNNING') {
+          if (goalMode === 'AUTO' || (goalMode === 'LONG_DIST' && isLongDistMonitoring)) {
+            const lineData = offCtx.getImageData(slitXCenter - 1, 0, 3, INTERNAL_H).data; 
+            if (previousLineDataRef.current) {
+              let diffSum = 0;
+              for (let i = 0; i < lineData.length; i += 4) {
+                diffSum += Math.abs(lineData[i] - previousLineDataRef.current[i]) + Math.abs(lineData[i+1] - previousLineDataRef.current[i+1]) + Math.abs(lineData[i+2] - previousLineDataRef.current[i+2]);
+              }
+              if ((diffSum / (lineData.length / 4 * 3)) > sensitivity && elapsed > 1500) {
+                setAppState('TRIGGERED'); postTriggerCounterRef.current = postTriggerFramesCount;
+              }
+            }
+            previousLineDataRef.current = new Uint8ClampedArray(lineData);
+          } else if (goalMode === 'MANUAL') {
+            if (elapsed >= recordDuration * 1000) { 
+              setAppState('REVIEW'); 
+              setReviewIndex(0); 
+            }
+          }
+        } 
+        else if (currentState === 'TRIGGERED' && (goalMode === 'AUTO' || goalMode === 'LONG_DIST')) {
+          postTriggerCounterRef.current--;
+          if (postTriggerCounterRef.current <= 0) {
+            setAppState('REVIEW'); 
+            setReviewIndex(Math.max(0, framesBufferRef.current.length - postTriggerFramesCount));
+          }
+        }
+      }
+    }
+    
+    if (currentState !== 'RESULT' && currentState !== 'INIT') {
+      ctx.fillStyle = 'rgba(255, 0, 0, 0.6)'; ctx.fillRect(c.width / 2 - 2, 0, 4, c.height);
+    }
+    requestRef.current = requestAnimationFrame(tick);
+  }, [sensitivity, timeOffset, isCameraRole, goalMode, recordDuration, expectedMin, expectedSec, recordBefore, highFpsMode]);
+
+  useEffect(() => {
+    if (isCameraRole) { requestRef.current = requestAnimationFrame(tick); return () => cancelAnimationFrame(requestRef.current); }
+  }, [tick, isCameraRole]);
+
+  // REVIEW時のコマ描画
+  useEffect(() => {
+    if (isCameraRole && appState === 'REVIEW' && reviewCanvasRef.current && framesBufferRef.current[reviewIndex]) {
+      const frame = framesBufferRef.current[reviewIndex];
+      const c = reviewCanvasRef.current;
+      const ctx = c.getContext('2d', { alpha: false });
+      
+      const tempCanvas = document.createElement('canvas');
+      tempCanvas.width = INTERNAL_W; tempCanvas.height = INTERNAL_H;
+      tempCanvas.getContext('2d').putImageData(frame.imageData, 0, 0);
+      
+      const ratio = Math.max(c.width / INTERNAL_W, c.height / INTERNAL_H);
+      const dw = INTERNAL_W * ratio; const dh = INTERNAL_H * ratio;
+      const dx = (c.width - dw) / 2; const dy = (c.height - dh) / 2;
+      
+      ctx.clearRect(0, 0, c.width, c.height);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(tempCanvas, dx, dy, dw, dh);
+
+      ctx.fillStyle = 'rgba(255, 0, 0, 0.8)';
+      ctx.fillRect(c.width / 2 - 2, 0, 4, c.height);
+    }
+  }, [reviewIndex, appState, isCameraRole]);
+
+  const handleTouchStart = (e) => { touchStartX.current = e.touches[0].clientX; };
+  const handleTouchMove = (e) => {
+    if (touchStartX.current === null || appState !== 'REVIEW') return;
+    const diffX = e.touches[0].clientX - touchStartX.current;
+    
+    if (Math.abs(diffX) > 10) {
+      const step = diffX > 0 ? -1 : 1; 
+      setReviewIndex(prev => Math.max(0, Math.min(framesBufferRef.current.length - 1, prev + step)));
+      touchStartX.current = e.touches[0].clientX; 
+    }
+  };
+  const handleTouchEnd = () => { touchStartX.current = null; };
+
+  const fallbackDownload = (canvas, filename, rank) => {
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    const a = document.createElement('a'); a.href = dataUrl; a.download = filename; document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    showToast(`✅ ${rank}着のタイムを記録・保存しました！`);
+  };
+
+  const recordTime = async () => {
+    const currentFrame = framesBufferRef.current[reviewIndex];
+    if (currentFrame) {
+      const timeStr = formatTime(currentFrame.time);
+      const rank = recordedTimes.length + 1;
+      setRecordedTimes(prev => [...prev, currentFrame.time]);
+
+      try {
+        const canvas = document.createElement('canvas'); 
+        canvas.width = INTERNAL_W; 
+        canvas.height = INTERNAL_H; 
+        const ctx = canvas.getContext('2d');
+        
+        ctx.putImageData(currentFrame.imageData, 0, 0);
+        
+        ctx.fillStyle = 'rgba(255, 0, 0, 0.8)'; ctx.fillRect(INTERNAL_W / 2 - 2, 0, 4, INTERNAL_H);
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.7)'; ctx.fillRect(0, INTERNAL_H - 70, INTERNAL_W, 70);
+        ctx.fillStyle = '#facc15'; ctx.font = 'bold 46px monospace'; ctx.fillText(`${rank}着: ${timeStr}`, 20, INTERNAL_H - 20);
+        
+        const filename = `photo_finish_${rank}_${timeStr.replace(/:/g, '-').replace(/\./g, '-')}.jpg`;
+
+        if (navigator.share && navigator.canShare) {
+          canvas.toBlob(async (blob) => {
+            const file = new File([blob], filename, { type: 'image/jpeg' });
+            if (navigator.canShare({ files: [file] })) {
+              try { await navigator.share({ files: [file], title: '写真判定画像' }); showToast(`✅ ${rank}着のタイムを記録しました！`); } catch (e) { fallbackDownload(canvas, filename, rank); }
+            } else { fallbackDownload(canvas, filename, rank); }
+          }, 'image/jpeg', 0.9);
+        } else { fallbackDownload(canvas, filename, rank); }
+      } catch (e) { showToast(`✅ ${rank}着を記録しました（画像保存エラー）`); }
+    }
+  };
+
+  const finishReview = () => setAppState('RESULT');
+
+  const cancelStarterSequence = useCallback(() => {
+    starterTimeoutRefs.current.forEach(clearTimeout); starterTimeoutRefs.current = [];
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    setStarterPhase('IDLE'); setIsTesting(false);
+  }, []);
+
+  const returnToTop = async () => {
+    cancelStarterSequence();
+    if (role === 'STARTER' && roomId) { try { await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'races', roomId), { starterJoined: false }); } catch (e) {} }
+    if (videoRef.current && videoRef.current.srcObject) { videoRef.current.srcObject.getTracks().forEach(track => track.stop()); videoRef.current.srcObject = null; }
+    if (requestRef.current) cancelAnimationFrame(requestRef.current);
+    
+    setRole(null); setRoomId(''); setJoinPin(''); setAppState('INIT'); setErrorMessage('');
+    setIsConnected(false); setShowSettings(false); setShowStarterSettings(false); setShowGlobalStarterSettings(false);
+    framesBufferRef.current = []; previousLineDataRef.current = null; setRecordedTimes([]);
+  };
+
+  // ==========================================
+  // ★ 音響エンジン
+  // ==========================================
+  const unlockAudio = () => {
+    if (!audioCtxRef.current) {
+      const AudioContext = window.AudioContext || window.webkitAudioContext;
+      if (AudioContext) audioCtxRef.current = new AudioContext();
+    }
+    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') audioCtxRef.current.resume();
+
+    if (gunAudioRef.current && !audioUnlockedRef.current) {
+      gunAudioRef.current.volume = 0;
+      const p = gunAudioRef.current.play();
+      if (p !== undefined) {
+        p.then(() => {
+          gunAudioRef.current.pause(); gunAudioRef.current.currentTime = 0; gunAudioRef.current.volume = 1; audioUnlockedRef.current = true;
+        }).catch(e => console.log("Audio unlock standby"));
+      }
+    }
+  };
+
+  const handleAudioUpload = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      try {
+        unlockAudio();
+        const arrayBuffer = event.target.result;
+        const audioBuffer = await audioCtxRef.current.decodeAudioData(arrayBuffer);
+        customGunBufferRef.current = audioBuffer;
+        setCustomAudioLoaded(true);
+        showToast("✅ カスタム号砲音をセットしました！");
+      } catch (err) { showToast("❌ 音声ファイルの読み込みに失敗しました"); }
+    };
+    reader.readAsArrayBuffer(file);
+  };
+
+  const playSynthGunSound = useCallback(() => {
+    if (!audioCtxRef.current) return;
+    const ctx = audioCtxRef.current; 
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator(); const oscGain = ctx.createGain();
+    osc.type = 'sine'; osc.frequency.setValueAtTime(150, t); osc.frequency.exponentialRampToValueAtTime(0.01, t + 0.5); 
+    oscGain.gain.setValueAtTime(2.0, t); oscGain.gain.exponentialRampToValueAtTime(0.01, t + 0.5);
+    osc.connect(oscGain); oscGain.connect(ctx.destination); 
+    
+    const bufferSize = ctx.sampleRate * 1; const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) data[i] = (Math.random() * 2 - 1);
+    const noiseSource = ctx.createBufferSource(); noiseSource.buffer = buffer;
+    const noiseFilter = ctx.createBiquadFilter(); noiseFilter.type = 'bandpass'; noiseFilter.frequency.setValueAtTime(1000, t); noiseFilter.Q.setValueAtTime(0.5, t);
+    const noiseGain = ctx.createGain(); noiseGain.gain.setValueAtTime(3.0, t); noiseGain.gain.exponentialRampToValueAtTime(0.01, t + 0.4);
+    noiseSource.connect(noiseFilter); noiseFilter.connect(noiseGain); noiseGain.connect(ctx.destination);
+    osc.start(t); noiseSource.start(t); osc.stop(t + 0.6); noiseSource.stop(t + 0.6);
+  }, []);
+
+  const playGunSound = useCallback(() => {
+    unlockAudio();
+    const ctx = audioCtxRef.current;
+    if (!ctx) return;
+    
+    if (customGunBufferRef.current) {
+      const source = ctx.createBufferSource();
+      source.buffer = customGunBufferRef.current;
+      source.connect(ctx.destination);
+      source.start(ctx.currentTime);
+    } else if (gunAudioRef.current) {
+      gunAudioRef.current.currentTime = 0;
+      gunAudioRef.current.volume = 1;
+      const playPromise = gunAudioRef.current.play();
+      if (playPromise !== undefined) {
+        playPromise.catch(e => { playSynthGunSound(); });
+      }
+    } else {
+      playSynthGunSound();
+    }
+  }, [playSynthGunSound]);
+
+  const speakText = (text) => {
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text); u.lang = 'en-US'; u.rate = 0.9; window.speechSynthesis.speak(u);
+    }
+  };
+
+  const triggerCloudStart = useCallback(async () => {
+    if (appState !== 'IDLE' || !isConnected) return; 
+    playGunSound();
+    const startTime = Date.now();
+    await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'races', roomId), { status: 'RUNNING', startTime: startTime, starterJoined: true });
+  }, [appState, isConnected, roomId, playGunSound]);
+
+  const testStartFromCamera = useCallback(async () => {
+    if (appState !== 'IDLE' || !roomId) return;
+    unlockAudio();
+    playGunSound();
+    const startTime = Date.now();
+    try {
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'races', roomId), { status: 'RUNNING', startTime: startTime });
+      showToast("▶️ テスト計測を開始しました");
+    } catch(e) { console.error(e); }
+  }, [appState, roomId, playGunSound, showToast]);
+
+  const startStarterSequence = useCallback(() => {
+    if (appState !== 'IDLE' || !isConnected || starterPhase !== 'IDLE') return;
+    unlockAudio();
+    if ('speechSynthesis' in window) { window.speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(''); u.volume = 0; window.speechSynthesis.speak(u); }
+
+    if (starterMode === 'MANUAL') { triggerCloudStart(); } else {
+      setStarterPhase('WAITING_MARKS');
+      const t1 = setTimeout(() => { speakText("On your marks"); setStarterPhase('MARKS'); }, 3000);
+      const t2 = setTimeout(() => { speakText("Set"); setStarterPhase('SET'); }, 3000 + voiceSetDelay * 1000);
+      const gunWait = voiceGunDelay + (Math.random() * 2 - 1) * voiceRandomness;
+      const t3 = setTimeout(() => { setStarterPhase('IDLE'); triggerCloudStart(); }, 3000 + voiceSetDelay * 1000 + gunWait * 1000);
+      starterTimeoutRefs.current = [t1, t2, t3];
+    }
+  }, [appState, isConnected, starterPhase, starterMode, voiceSetDelay, voiceGunDelay, voiceRandomness, triggerCloudStart]);
+
+  const testStarterSequence = useCallback(() => {
+    if (isTesting) return;
+    setIsTesting(true);
+    unlockAudio();
+    if ('speechSynthesis' in window) { window.speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(''); u.volume = 0; window.speechSynthesis.speak(u); }
+
+    if (starterMode === 'MANUAL') { 
+      playGunSound(); showToast("🔊 号砲を鳴らしました"); setTimeout(() => setIsTesting(false), 1000);
+    } else {
+      showToast("⏱️ テストを開始します (3秒後にOn your marks)");
+      const t1 = setTimeout(() => { speakText("On your marks"); }, 3000);
+      const t2 = setTimeout(() => { speakText("Set"); }, 3000 + voiceSetDelay * 1000);
+      const gunWait = voiceGunDelay + (Math.random() * 2 - 1) * voiceRandomness;
+      const t3 = setTimeout(() => { 
+        playGunSound(); showToast("🔊 号砲！"); setIsTesting(false);
+      }, 3000 + voiceSetDelay * 1000 + gunWait * 1000);
+      starterTimeoutRefs.current = [t1, t2, t3];
+    }
+  }, [starterMode, voiceSetDelay, voiceGunDelay, voiceRandomness, playGunSound, isTesting, showToast]);
+
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (role === 'STARTER' && appState === 'IDLE' && starterPhase === 'IDLE' && !showStarterSettings) {
+        if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); startStarterSequence(); }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown); return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [role, appState, starterPhase, showStarterSettings, startStarterSequence]);
+
+  const renderToastMessages = () => (
+    <div className="absolute top-4 inset-x-0 z-50 flex flex-col items-center gap-2 pointer-events-none">
+      {errorMessage && (
+        <div className="bg-red-600 text-white px-6 py-3 rounded-full flex items-center gap-2 shadow-2xl font-bold animate-bounce">
+          <AlertCircle size={20} /> {errorMessage}
+        </div>
+      )}
+      {toastMessage && (
+        <div className="bg-green-600 text-white px-6 py-3 rounded-full flex items-center gap-2 shadow-2xl font-bold animate-in fade-in slide-in-from-top-4">
+          <Check size={20} /> {toastMessage}
+        </div>
+      )}
+    </div>
+  );
+
+  const renderStarterSettingsPanel = (onClose) => (
+    <div className="absolute bottom-0 inset-x-0 z-[100] bg-gray-900/95 border-t border-gray-700 rounded-t-3xl backdrop-blur-xl p-6 shadow-2xl pb-10 pointer-events-auto animate-in slide-in-from-bottom-10 duration-200">
+      <div className="flex justify-between items-center mb-6 max-w-2xl mx-auto w-full">
+        <h3 className="text-lg font-bold text-white flex items-center gap-2 font-sans"><Settings size={20} /> スタート事前設定＆テスト</h3>
+        <button onClick={() => { cancelStarterSequence(); onClose(); }} className="bg-gray-800 hover:bg-gray-700 p-2 rounded-full active:scale-90 transition-transform"><X size={20} className="text-gray-400" /></button>
+      </div>
+      
+      <div className="max-w-2xl mx-auto w-full h-[60vh] overflow-y-auto pb-10 pr-2">
+        <div className="w-full bg-yellow-900/30 border border-yellow-500/40 p-3 rounded-xl flex items-center gap-3 text-left mb-6 shadow-md">
+          <Volume2 size={24} className="text-yellow-400 shrink-0"/>
+          <div>
+            <p className="text-sm text-yellow-100 font-bold">音が鳴らない場合（iPhone等）</p>
+            <p className="text-xs text-yellow-200/80">本体横のマナーモードスイッチを解除し、音量を上げてください。</p>
+          </div>
+        </div>
+
+        <div className="flex flex-col sm:flex-row gap-2 bg-black/50 p-2 rounded-xl w-full border border-gray-700 mb-6">
+          <button onClick={() => setStarterMode('MANUAL')} className={`flex-1 py-3 rounded-lg text-sm font-bold transition-all ${starterMode === 'MANUAL' ? 'bg-red-600 text-white shadow-md' : 'text-gray-400 hover:text-white'}`}>即時(手動/リモコン)</button>
+          <button onClick={() => setStarterMode('VOICE')} className={`flex-1 py-3 rounded-lg text-sm font-bold transition-all ${starterMode === 'VOICE' ? 'bg-red-600 text-white shadow-md' : 'text-gray-400 hover:text-white'}`}>自動: 英語音声</button>
+        </div>
+        
+        {starterMode === 'VOICE' && (
+          <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-6 mb-6">
+            <div className="flex flex-col gap-2">
+              <div className="flex justify-between text-sm text-gray-300 font-sans"><span className="flex items-center gap-1"><Timer size={16}/>On your marks ～ Set</span><span className="text-white font-bold">{voiceSetDelay}秒</span></div>
+              <input type="range" min="3" max="20" step="1" value={voiceSetDelay} onChange={(e) => setVoiceSetDelay(Number(e.target.value))} className="w-full accent-red-500" />
+            </div>
+            <div className="flex flex-col gap-2">
+              <div className="flex justify-between text-sm text-gray-300 font-sans"><span className="flex items-center gap-1"><Timer size={16}/>Set ～ 号砲 基準時間</span><span className="text-white font-bold">{voiceGunDelay.toFixed(1)}秒</span></div>
+              <input type="range" min="1.0" max="5.0" step="0.1" value={voiceGunDelay} onChange={(e) => setVoiceGunDelay(Number(e.target.value))} className="w-full accent-red-500" />
+            </div>
+            <div className="flex flex-col gap-2 sm:col-span-2">
+              <div className="flex justify-between text-sm text-gray-300 font-sans"><span className="flex items-center gap-1"><Settings size={16}/>号砲のランダムなブレ幅</span><span className="text-white font-bold">±{voiceRandomness.toFixed(1)}秒</span></div>
+              <input type="range" min="0.0" max="1.0" step="0.1" value={voiceRandomness} onChange={(e) => setVoiceRandomness(Number(e.target.value))} className="w-full accent-red-500" />
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-col gap-3 bg-white/5 p-4 rounded-xl border border-gray-700 mb-6">
+          <div className="flex justify-between items-center">
+            <div className="text-white font-bold font-sans flex items-center gap-2"><Upload size={18} className="text-yellow-400"/> カスタム号砲音のセット</div>
+            {customAudioLoaded && <span className="bg-green-600 text-white text-[10px] px-2 py-1 rounded-full font-bold">セット完了</span>}
+          </div>
+          <p className="text-xs text-gray-400 leading-relaxed">
+            スマホ内の音声ファイル（mp3等）を選択すると、スタート時の号砲として優先的に使用できます。<br/>
+            ※セットしなくても、Google Driveの銃声が自動で鳴ります。
+          </p>
+          <input 
+            type="file" 
+            accept="audio/*,audio/mpeg,.mp3,.wav,.m4a" 
+            onChange={handleAudioUpload}
+            className="text-sm text-gray-300 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-bold file:bg-yellow-500 file:text-black hover:file:bg-yellow-400 cursor-pointer mt-1" 
+          />
+        </div>
+
+        <div className="bg-gray-800 p-4 rounded-xl border border-gray-700 flex flex-col items-center gap-3">
+           <p className="text-sm text-gray-400 text-center">実際のタイミングと音声をテストします</p>
+           {!isTesting ? (
+             <button onClick={testStarterSequence} className="bg-blue-600 hover:bg-blue-500 text-white font-bold py-3 px-8 rounded-full flex items-center gap-2 shadow-lg active:scale-95 transition-transform w-full sm:w-auto justify-center">
+               <Volume2 size={20}/> 設定をテスト再生する
+             </button>
+           ) : (
+             <button onClick={cancelStarterSequence} className="bg-red-600 hover:bg-red-500 text-white font-bold py-3 px-8 rounded-full flex items-center gap-2 shadow-lg active:scale-95 transition-transform w-full sm:w-auto justify-center animate-pulse">
+               <X size={20}/> テストを中断する
+             </button>
+           )}
+        </div>
+      </div>
+    </div>
+  );
+
+  if (authError) return <div className="w-screen h-screen bg-black flex items-center justify-center text-white font-bold p-6 text-center">サーバーへの接続に失敗しました。<br/>画面をリロードしてください。</div>;
+  if (!user) return <div className="w-screen h-screen bg-black flex items-center justify-center text-white font-bold">システムを起動しています...</div>;
+
+  return (
+    <div className="relative w-screen h-screen bg-black overflow-hidden font-mono text-white select-none flex flex-col">
+      {renderToastMessages()}
+
+      {/* --- 役割選択画面 --- */}
+      {!role && (
+        <div className="absolute inset-0 bg-gray-900 flex flex-col items-center justify-center p-6 overflow-y-auto z-40">
+          <h1 className="text-3xl md:text-4xl font-black mb-8 md:mb-12 flex items-center gap-3"><LinkIcon className="text-blue-400" size={36}/>クラウド連動 計測システム</h1>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-8 w-full max-w-5xl">
+            <div className="bg-gray-800 p-8 rounded-3xl border border-gray-700 flex flex-col items-center gap-6 shadow-xl relative overflow-hidden">
+              <div className="absolute top-0 inset-x-0 h-1 bg-blue-500"></div>
+              <div className="w-20 h-20 bg-blue-600 rounded-full flex items-center justify-center shadow-lg"><Camera size={40} /></div>
+              <div className="text-center"><h2 className="text-2xl font-bold mb-2">ゴール判定カメラ</h2><p className="text-gray-400 text-sm">部屋を作成し、ゴールラインの最終タイムを記録・確定させます。</p></div>
+              <button onClick={initGoalRole} className="w-full mt-auto bg-blue-600 hover:bg-blue-500 py-4 rounded-xl font-bold text-lg active:scale-95 transition-transform shadow-md">部屋を作成する</button>
+            </div>
+            <div className="bg-gray-800 p-8 rounded-3xl border border-gray-700 flex flex-col items-center gap-6 shadow-xl relative overflow-hidden">
+               <div className="absolute top-0 inset-x-0 h-1 bg-green-500"></div>
+              <div className="text-center w-full">
+                <h2 className="text-2xl font-bold mb-2">既存の部屋に参加</h2><p className="text-gray-400 text-sm mb-6">ゴール端末に表示された4桁の番号を入力してください。</p>
+                <input type="text" maxLength={4} placeholder="PIN番号" value={joinPin} onChange={(e) => setJoinPin(e.target.value.replace(/[^0-9]/g, ''))} className="w-full max-w-xs bg-gray-900 border border-gray-600 rounded-xl px-4 py-3 text-center text-3xl font-mono tracking-widest focus:outline-none focus:border-green-500 mb-2 shadow-inner" />
+              </div>
+              <div className="flex flex-col w-full mt-auto gap-3">
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <button onClick={() => joinRoom('CHECKPOINT')} className="flex-1 bg-yellow-600 hover:bg-yellow-500 py-4 rounded-xl font-bold active:scale-95 transition-transform flex items-center justify-center gap-2 shadow-md"><MapPin size={20} /> 中間カメラ</button>
+                  <button onClick={() => joinRoom('STARTER')} className="flex-1 bg-red-600 hover:bg-red-500 py-4 rounded-xl font-bold active:scale-95 transition-transform flex items-center justify-center gap-2 shadow-md"><Smartphone size={20} /> スタート号砲</button>
+                </div>
+                <button onClick={() => setShowGlobalStarterSettings(true)} className="w-full bg-gray-700 hover:bg-gray-600 py-3 rounded-xl font-bold text-sm text-gray-300 active:scale-95 transition-transform flex items-center justify-center gap-2 border border-gray-600">
+                  <Settings size={18} /> スタート設定の事前確認・音声テスト
+                </button>
+              </div>
+            </div>
+          </div>
+          {showGlobalStarterSettings && renderStarterSettingsPanel(() => setShowGlobalStarterSettings(false))}
+        </div>
+      )}
+
+      {/* --- スタート画面 --- */}
+      {role === 'STARTER' && (
+        <div className="absolute inset-0 bg-gray-900 flex flex-col items-center justify-center p-6 z-40">
+          <div className="absolute top-6 left-6 flex items-center gap-4 z-50">
+            <button onClick={returnToTop} className="bg-gray-800 hover:bg-gray-700 p-3 rounded-full transition-transform active:scale-90 border border-gray-600 shadow-lg"><ArrowLeft size={24} /></button>
+            <div className="text-gray-500 font-mono">ROOM: <span className="text-white font-bold">{roomId}</span></div>
+          </div>
+          <div className="absolute top-6 right-6 z-50">
+            {isConnected ? (
+               <div className="bg-green-900/40 px-4 py-2 rounded-full border border-green-500/50 flex items-center gap-2 shadow-[0_0_15px_rgba(34,197,94,0.2)]"><div className="w-2 h-2 bg-green-500 rounded-full animate-pulse"></div><span className="text-green-400 font-bold text-sm">接続済み</span></div>
+            ) : (
+               <div className="bg-red-900/40 px-4 py-2 rounded-full border border-red-500/50 flex items-center gap-2"><div className="w-2 h-2 bg-red-500 rounded-full"></div><span className="text-red-400 font-bold text-sm">切断されました</span></div>
+            )}
+          </div>
+          
+          {appState === 'IDLE' ? (
+            <>
+              {starterPhase === 'IDLE' ? (
+                <div className="flex flex-col items-center w-full max-w-sm gap-12 mt-10">
+                  <div className="text-center">
+                    <h2 className="text-3xl font-black mb-2 text-red-500">STARTER</h2>
+                    <p className="text-gray-400 text-sm">タップすると即座に号砲が鳴ります。</p>
+                  </div>
+                  <button onClick={startStarterSequence} disabled={!isConnected} className={`w-56 h-56 rounded-full flex items-center justify-center transition-all ${isConnected ? 'bg-red-600 hover:bg-red-500 shadow-[0_0_50px_rgba(220,38,38,0.5)] active:scale-90 cursor-pointer' : 'bg-gray-800 text-gray-600 border-4 border-gray-700 cursor-not-allowed'}`}>
+                    <span className="text-4xl font-black tracking-widest">{isConnected ? 'START' : 'WAIT'}</span>
+                  </button>
+                  <div className="text-center">
+                    {isConnected && <p className="text-gray-500 text-sm font-bold mb-1">Bluetoothリモコン (Enter) 対応</p>}
+                    {!isConnected && <p className="text-red-400 text-sm font-bold">ゴール端末からの応答を待っています...</p>}
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-col items-center w-full max-w-sm gap-8">
+                  <div className="text-center">
+                    <h2 className="text-4xl font-black mb-2 text-yellow-500 animate-pulse">{starterPhase === 'WAITING_MARKS' && '待機中 (3秒)...'}{starterPhase === 'MARKS' && 'On your marks...'}{starterPhase === 'SET' && 'Set...'}</h2>
+                    <p className="text-gray-400">自動スタートシーケンス実行中</p>
+                  </div>
+                  <div className="w-32 h-32 border-8 border-yellow-500 border-t-transparent rounded-full animate-spin"></div>
+                  <button onClick={cancelStarterSequence} className="mt-8 bg-gray-800 hover:bg-gray-700 px-8 py-4 rounded-full font-bold active:scale-95 transition-transform border border-gray-600 flex items-center gap-2"><X size={20} /> キャンセルして戻る</button>
+                </div>
+              )}
+              {starterPhase === 'IDLE' && !showStarterSettings && (
+                <div className="absolute bottom-6 right-6 z-30 pointer-events-auto">
+                  <button onClick={() => setShowStarterSettings(true)} className="bg-gray-800/90 hover:bg-gray-700 p-4 rounded-full border border-gray-600 shadow-[0_0_15px_rgba(0,0,0,0.5)] backdrop-blur-sm active:scale-90 transition-transform"><Settings size={28} className="text-white" /></button>
+                </div>
+              )}
+              {starterPhase === 'IDLE' && showStarterSettings && renderStarterSettingsPanel(() => setShowStarterSettings(false))}
+            </>
+          ) : (
+            <div className="flex flex-col items-center w-full max-w-sm gap-12">
+               <div className="text-center">
+                <h2 className="text-3xl font-black mb-2 text-yellow-500">RACING...</h2>
+                <p className="text-gray-400">現在レース中です。<br/>各カメラで判定が行われています。</p>
+              </div>
+              <div className="w-32 h-32 border-8 border-yellow-500 border-t-transparent rounded-full animate-spin opacity-50"></div>
+              <button onClick={triggerCloudReset} className="mt-12 bg-gray-700 hover:bg-gray-600 px-8 py-4 rounded-full font-bold active:scale-95 transition-transform flex items-center gap-2"><RotateCcw size={20} /> 計測をリセット</button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* --- カメラ画面 (GOAL / CHECKPOINT) --- */}
+      {isCameraRole && appState !== 'REVIEW' && (
+        <div className="relative w-full h-full">
+          <video ref={videoRef} className="hidden" playsInline muted autoPlay />
+          <canvas ref={displayCanvasRef} className="absolute inset-0 z-0 w-full h-full object-cover" />
+
+          <div className="absolute top-0 inset-x-0 z-10 p-4 flex flex-col items-center pointer-events-none">
+            <div className="w-full flex justify-between items-start pointer-events-auto mb-2">
+              <button onClick={returnToTop} className="bg-gray-800/80 hover:bg-gray-700 p-3 rounded-full backdrop-blur-sm border border-gray-600 transition-transform active:scale-90 shadow-lg"><ArrowLeft size={24} /></button>
+              <div className="flex flex-col items-end gap-1.5">
+                <div className="bg-gray-800/80 px-4 py-1.5 rounded-full border border-gray-600 flex items-center gap-2 backdrop-blur-sm shadow-lg">
+                  <span className={`text-xs font-sans hidden sm:inline ${themeColor}`}>{role === 'GOAL' ? '参加PIN:' : '中間PIN:'}</span>
+                  <span className={`text-xl font-bold tracking-widest ${themeColor}`}>{roomId}</span>
+                </div>
+                {appState === 'IDLE' && (
+                  <div className={`px-3 py-1 rounded-full text-xs font-bold border backdrop-blur-sm shadow-lg flex items-center gap-1.5 ${isConnected ? 'bg-green-900/80 border-green-500/50 text-green-400' : 'bg-red-900/80 border-red-500/50 text-red-400'}`}>
+                    <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-green-500 animate-pulse' : 'bg-red-500'}`}></div>
+                    {isConnected ? '接続済' : 'スタート端末未接続'}
+                  </div>
+                )}
+              </div>
+            </div>
+            {appState !== 'INIT' && appState !== 'RESULT' && (
+              <div ref={timeDisplayRef} className={`text-5xl md:text-7xl font-black tabular-nums tracking-tighter drop-shadow-[0_0_8px_rgba(0,0,0,1)] text-white`}>00:00.000</div>
+            )}
+          </div>
+
+          {/* ★ 新規追加: カメラレンズとズームのコントロールパネル */}
+          {appState === 'IDLE' && !showSettings && (
+            <div className="absolute top-20 right-4 z-30 flex flex-col gap-4 pointer-events-auto items-end">
+              {/* レンズ切替 */}
+              {videoDevices.length > 1 && (
+                <div className="bg-black/60 p-2 rounded-xl backdrop-blur-sm border border-gray-600 flex flex-col gap-1 shadow-lg">
+                  <label className="text-[10px] text-gray-300 font-bold ml-1">レンズ切替</label>
+                  <select 
+                    value={selectedDeviceId} 
+                    onChange={handleDeviceChange}
+                    className="bg-gray-800 text-white text-xs rounded-lg py-2 px-2 border border-gray-600 focus:outline-none focus:border-yellow-500 w-32 sm:w-40 appearance-none"
+                  >
+                    {videoDevices.map((d, i) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label || `カメラ ${i + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {/* ズームスライダー */}
+              {zoomCapabilities && (
+                <div className="bg-black/60 p-3 rounded-xl backdrop-blur-sm border border-gray-600 flex flex-col items-center gap-2 shadow-lg">
+                  <span className="text-[10px] text-gray-300 font-bold">ズーム</span>
+                  <div className="h-32 w-12 flex items-center justify-center">
+                    <input 
+                      type="range" 
+                      min={zoomCapabilities.min} 
+                      max={zoomCapabilities.max} 
+                      step={zoomCapabilities.step} 
+                      value={zoomValue} 
+                      onChange={handleZoomChange}
+                      className="w-32 h-2 accent-yellow-500 bg-gray-700 rounded-lg appearance-none cursor-pointer"
+                      style={{ transform: 'rotate(-90deg)' }}
+                    />
+                  </div>
+                  <span className="text-xs text-yellow-400 font-mono font-bold mt-2">{zoomValue.toFixed(1)}x</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {appState === 'INIT' && (
+            <div className="absolute inset-0 flex items-center justify-center z-20">
+              <div className="bg-blue-600 text-white font-bold py-4 px-8 rounded-full flex items-center gap-3 text-xl shadow-lg animate-pulse"><Camera size={28} /> カメラを準備中...</div>
+            </div>
+          )}
+
+          {appState === 'IDLE' && !showSettings && (
+            <>
+              <div className="absolute bottom-6 left-6 z-30 pointer-events-auto">
+                <button onClick={testStartFromCamera} className="bg-red-600/90 hover:bg-red-500 px-4 py-3 rounded-full border border-red-500/50 shadow-[0_0_15px_rgba(220,38,38,0.5)] backdrop-blur-sm active:scale-90 transition-transform flex items-center gap-2">
+                  <Play size={20} className="text-white fill-white" />
+                  <span className="text-white font-bold text-sm">テスト開始</span>
+                </button>
+              </div>
+              <div className="absolute bottom-6 right-6 z-30 pointer-events-auto">
+                <button onClick={() => setShowSettings(true)} className="bg-gray-800/90 hover:bg-gray-700 p-4 rounded-full border border-gray-600 shadow-[0_0_15px_rgba(0,0,0,0.5)] backdrop-blur-sm active:scale-90 transition-transform"><Settings size={28} className="text-white" /></button>
+              </div>
+            </>
+          )}
+
+          {appState === 'IDLE' && showSettings && (
+            <div className="absolute bottom-0 inset-x-0 z-40 bg-gray-900/95 border-t border-gray-700 rounded-t-3xl backdrop-blur-xl p-6 shadow-2xl pb-10 pointer-events-auto animate-in slide-in-from-bottom-10 duration-200">
+              <div className="flex justify-between items-center mb-6">
+                <h3 className="text-lg font-bold text-white flex items-center gap-2 font-sans"><Settings size={20} /> 測定モード設定</h3>
+                <button onClick={() => setShowSettings(false)} className="bg-gray-800 hover:bg-gray-700 p-2 rounded-full active:scale-90 transition-transform"><X size={20} className="text-gray-400" /></button>
+              </div>
+              
+              <div className="flex justify-between items-center bg-white/5 p-4 rounded-xl mb-6">
+                 <div>
+                   <div className="text-white font-bold font-sans flex items-center gap-2"><Zap size={18} className="text-yellow-400"/>高精度 (120fps) モード</div>
+                   <div className="text-gray-400 text-[10px] sm:text-xs mt-1">対応機種で0.01秒より細かいコマ送りが可能になります。<br/>※動体ブレを防ぐには明るい屋外での撮影が必要です。</div>
+                 </div>
+                 <label className="relative inline-flex items-center cursor-pointer">
+                    <input type="checkbox" className="sr-only peer" checked={highFpsMode} onChange={(e) => handleFpsToggle(e.target.checked)} />
+                    <div className="w-11 h-6 bg-gray-600 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-yellow-400"></div>
+                 </label>
+              </div>
+
+              <div className="flex bg-black/50 p-1 rounded-xl w-full border border-gray-700 mb-6 overflow-x-auto">
+                <button onClick={() => setGoalMode('AUTO')} className={`flex-1 min-w-[100px] py-3 rounded-lg text-sm font-bold transition-all ${goalMode === 'AUTO' ? (role === 'GOAL' ? 'bg-blue-600 text-white' : 'bg-yellow-600 text-white') : 'text-gray-400 hover:text-white'}`}>短距離: 自動感知</button>
+                <button onClick={() => setGoalMode('MANUAL')} className={`flex-1 min-w-[100px] py-3 rounded-lg text-sm font-bold transition-all ${goalMode === 'MANUAL' ? (role === 'GOAL' ? 'bg-blue-600 text-white' : 'bg-yellow-600 text-white') : 'text-gray-400 hover:text-white'}`}>短距離: 指定時間</button>
+                <button onClick={() => setGoalMode('LONG_DIST')} className={`flex-1 min-w-[120px] py-3 rounded-lg text-sm font-bold transition-all ${goalMode === 'LONG_DIST' ? (role === 'GOAL' ? 'bg-blue-600 text-white' : 'bg-yellow-600 text-white') : 'text-gray-400 hover:text-white'}`}>長距離: 予想タイム</button>
+              </div>
+
+              <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-6">
+                {goalMode === 'AUTO' && (
+                  <div className="flex flex-col gap-2">
+                    <div className="flex justify-between text-sm text-gray-300 font-sans"><span className="flex items-center gap-1"><Crosshair size={16}/>感知センサー感度</span><span>{sensitivity}</span></div>
+                    <input type="range" min="10" max="80" value={sensitivity} onChange={(e) => setSensitivity(Number(e.target.value))} className={`w-full ${role==='GOAL'?'accent-blue-500':'accent-yellow-500'}`} />
+                  </div>
+                )}
+                {goalMode === 'MANUAL' && (
+                  <div className="flex flex-col gap-2">
+                    <div className="flex justify-between text-sm text-gray-300 font-sans"><span className="flex items-center gap-1"><Timer size={16}/>スタート後の録画時間</span><span className="text-white font-bold">{recordDuration}秒</span></div>
+                    <input type="range" min="5" max="30" step="1" value={recordDuration} onChange={(e) => setRecordDuration(Number(e.target.value))} className={`w-full ${role==='GOAL'?'accent-blue-500':'accent-yellow-500'}`} />
+                  </div>
+                )}
+                {goalMode === 'LONG_DIST' && (
+                  <div className="flex flex-col gap-3 sm:col-span-2 bg-black/30 p-4 rounded-xl border border-gray-700">
+                    <div className="flex justify-between items-center text-sm text-gray-300 font-sans">
+                       <span className="flex items-center gap-1"><Timer size={16}/>1着のゴール予想タイム</span>
+                       <div className="flex gap-2 items-center">
+                         <input type="number" min="0" value={expectedMin} onChange={e=>setExpectedMin(Number(e.target.value))} className="w-16 bg-gray-800 text-white text-center rounded py-1 border border-gray-600" />分
+                         <input type="number" min="0" max="59" value={expectedSec} onChange={e=>setExpectedSec(Number(e.target.value))} className="w-16 bg-gray-800 text-white text-center rounded py-1 border border-gray-600" />秒
+                       </div>
+                    </div>
+                    <div className="flex justify-between items-center text-sm text-gray-300 font-sans mt-2">
+                       <span className="flex items-center gap-1"><Camera size={16}/>その何秒前から監視(録画)を始めるか</span>
+                       <span className="text-white font-bold">{recordBefore}秒前</span>
+                    </div>
+                    <input type="range" min="10" max="60" step="5" value={recordBefore} onChange={(e) => setRecordBefore(Number(e.target.value))} className={`w-full ${role==='GOAL'?'accent-blue-500':'accent-yellow-500'}`} />
+                  </div>
+                )}
+                
+                <div className="flex flex-col gap-2">
+                  <div className="flex justify-between text-sm text-gray-300 font-sans"><span className="flex items-center gap-1"><Settings size={16}/>通信ラグ補正 (通常は0)</span><span>{timeOffset}ms</span></div>
+                  <input type="range" min="-100" max="100" step="10" value={timeOffset} onChange={(e) => setTimeOffset(Number(e.target.value))} className={`w-full ${role==='GOAL'?'accent-blue-500':'accent-yellow-500'}`} />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {appState === 'RUNNING' && goalMode === 'AUTO' && (
+            <div className="absolute bottom-10 inset-x-0 flex justify-center pointer-events-none z-20">
+              <div className="animate-pulse text-red-500 font-bold text-lg flex items-center gap-2 bg-black/70 py-2 px-6 rounded-full backdrop-blur-md border border-red-500/30 shadow-lg">
+                <div className="w-3 h-3 bg-red-500 rounded-full animate-ping"></div>通過判定を監視中...
+              </div>
+            </div>
+          )}
+
+          {appState === 'RUNNING' && goalMode === 'MANUAL' && (
+            <div className="absolute bottom-10 inset-x-0 flex justify-center pointer-events-none z-20">
+              <div className="text-yellow-400 font-bold text-lg flex items-center gap-2 bg-black/70 py-2 px-6 rounded-full backdrop-blur-md border border-yellow-500/30 shadow-lg">
+                <div className="w-3 h-3 bg-yellow-400 rounded-full animate-pulse"></div>録画中... (最大 {recordDuration} 秒間)
+              </div>
+            </div>
+          )}
+
+          {appState === 'RUNNING' && goalMode === 'LONG_DIST' && (
+            <div className="absolute bottom-10 inset-x-0 flex justify-center pointer-events-none z-20"><div ref={longDistStatusRef} className="opacity-0"></div></div>
+          )}
+
+          {appState === 'TRIGGERED' && (goalMode === 'AUTO' || goalMode === 'LONG_DIST') && (
+            <div className="absolute bottom-10 inset-x-0 flex justify-center pointer-events-none z-20">
+              <div className="text-yellow-400 font-bold text-lg flex items-center gap-2 bg-black/70 py-2 px-6 rounded-full backdrop-blur-md border border-yellow-500/30 shadow-lg">
+                通過を検知！映像を処理中...
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ★ 新生・写真判定UI (コマ送り方式) */}
+      {isCameraRole && appState === 'REVIEW' && (
+        <div className="absolute inset-0 z-30 bg-black flex flex-col pointer-events-auto h-[100dvh] overflow-hidden">
+          
+          {/* 背景：写真判定ビュー (コマ表示) */}
+          <div 
+            className="absolute inset-0 z-0 touch-none flex items-center justify-center bg-gray-900"
+            onTouchStart={handleTouchStart}
+            onTouchMove={handleTouchMove}
+            onTouchEnd={handleTouchEnd}
+          >
+            <canvas 
+              ref={reviewCanvasRef} 
+              className="w-full h-full object-contain" 
+            />
+          </div>
+
+          {/* 上部：戻るボタン */}
+          <div className="absolute top-4 left-4 z-50 pointer-events-auto">
+             <button onClick={returnToTop} className="w-12 h-12 bg-gray-800/80 hover:bg-gray-700 rounded-full backdrop-blur-sm border border-gray-600 transition-transform active:scale-90 shadow-lg flex items-center justify-center">
+               <ArrowLeft size={24} className="text-white" />
+             </button>
+          </div>
+
+          {/* スワイプ案内 */}
+          <div className="absolute top-20 left-1/2 transform -translate-x-1/2 z-50 pointer-events-none w-max">
+             <div className="bg-black/70 px-4 py-2 rounded-full text-white text-xs sm:text-sm font-bold font-sans backdrop-blur-md shadow-2xl flex items-center gap-2">
+                👈 左右スワイプでコマ送り 👉
+             </div>
+          </div>
+
+          {/* 下部：コントロールパネル */}
+          <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-gray-900 via-gray-900/90 to-transparent pt-20 p-4 pb-safe flex flex-col gap-4 z-50 pointer-events-auto">
+            
+            {/* 記録済みリスト */}
+            <div className="absolute right-4 bottom-[120px] sm:bottom-[100px] z-50 pointer-events-auto">
+              <div className="bg-gray-800/90 backdrop-blur-sm px-4 py-2 rounded-t-xl text-white font-mono text-xs sm:text-sm text-center border border-b-0 border-gray-600 shadow-lg">
+                 記録済み: {recordedTimes.length}人
+              </div>
+              {recordedTimes.length > 0 && (
+                <div className="w-40 sm:w-48 p-2 bg-gray-900/90 backdrop-blur-sm rounded-b-xl rounded-tl-xl max-h-24 sm:max-h-32 overflow-y-auto border border-gray-600 shadow-xl pointer-events-auto">
+                  {recordedTimes.map((time, idx) => (
+                    <div key={idx} className="flex justify-between text-xs sm:text-sm font-mono mb-1 last:mb-0 border-b border-gray-800 pb-1 last:border-0 last:pb-0">
+                      <span className="text-gray-400">{idx + 1}着</span>
+                      <span className="text-white">{formatTime(time)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="flex gap-4 items-end mt-auto w-full">
+              {/* 左側：タイムと微調整 */}
+              <div className="flex flex-col gap-3 w-40 sm:w-48 shrink-0">
+                <div className="bg-black/80 text-yellow-400 text-center font-mono font-bold text-2xl sm:text-3xl py-2 rounded-xl border border-gray-600 shadow-inner">
+                  {framesBufferRef.current[reviewIndex] ? formatTime(framesBufferRef.current[reviewIndex].time) : '00:00.000'}
+                </div>
+                <div className="flex gap-2">
+                  <button onClick={() => setReviewIndex(Math.max(0, reviewIndex - 1))} className="flex-1 py-3 rounded-xl bg-gray-700 hover:bg-gray-600 active:scale-90 text-white flex justify-center items-center shadow-md border border-gray-600"><ChevronLeft size={24}/></button>
+                  <button onClick={() => setReviewIndex(Math.min(framesBufferRef.current.length - 1, reviewIndex + 1))} className="flex-1 py-3 rounded-xl bg-gray-700 hover:bg-gray-600 active:scale-90 text-white flex justify-center items-center shadow-md border border-gray-600"><ChevronRight size={24}/></button>
+                </div>
+              </div>
+
+              {/* 右側：記録・結果ボタン */}
+              <div className="flex-1 flex flex-col gap-3">
+                <button onClick={recordTime} className="w-full bg-yellow-500 hover:bg-yellow-400 text-black font-black py-3 sm:py-4 rounded-xl shadow-lg transition-transform active:scale-95 flex items-center justify-center gap-2 text-sm sm:text-lg border-2 border-yellow-400">
+                   <Download size={22} /> {recordedTimes.length + 1}着を記録
+                </button>
+                <button onClick={finishReview} className="w-full bg-gray-700 hover:bg-gray-600 text-white font-bold py-3 rounded-xl shadow-lg transition-transform active:scale-95 border border-gray-600 text-sm">
+                   結果一覧へ
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- 結果画面 --- */}
+      {appState === 'RESULT' && (
+        <div className="absolute inset-0 z-40 bg-black/80 backdrop-blur-md flex flex-col items-center justify-center p-6 pointer-events-auto">
+          <div className="w-full max-w-lg flex flex-col items-center gap-4 p-8 rounded-3xl">
+            <div className="text-gray-400 font-bold tracking-widest font-sans">{resultLabel}</div>
+            <div className="w-full bg-gray-900 rounded-2xl p-6 border border-gray-700 shadow-inner max-h-64 overflow-y-auto">
+              {recordedTimes.length === 0 ? <div className="text-center text-gray-500 font-sans py-4">記録がありません</div> : (
+                recordedTimes.map((time, idx) => (
+                  <div key={idx} className="flex justify-between items-center text-2xl font-mono mb-4 last:mb-0 border-b border-gray-800 pb-4 last:border-0 last:pb-0">
+                        <span className={`${role==='GOAL'?'text-blue-400':'text-yellow-500'} font-black`}>{idx + 1}着</span>
+                        <span className="text-white font-bold tracking-wider drop-shadow-md">{formatTime(time)}</span>
+                  </div>
+                ))
+              )}
+            </div>
+            
+            <button onClick={resetRaceCloud} className="w-full mt-4 bg-gray-700 hover:bg-gray-600 text-white font-bold py-4 px-8 rounded-xl flex justify-center items-center gap-3 text-lg transition-transform active:scale-95 shadow-lg">
+              <RotateCcw size={24} />
+              次のレースへ (リセット)
+            </button>
+            <p className="text-gray-500 text-xs font-sans mt-2 text-center">スタート端末からでもリセット可能です</p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
